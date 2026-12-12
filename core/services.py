@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import math
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import pandas as pd
 
@@ -13,6 +13,7 @@ from core.backtest import BacktestConfig, aggregate_metrics, run_backtest
 from core.broker import LocalPaperBroker, make_broker
 from core.config import PROJECT_ROOT, Settings, load_settings
 from core.data import get_headlines, get_history
+from core.portfolio import Holding, HoldingsStore, run_portfolio_backtest, valuation
 from core.screener import run_screener, screen_ticker
 
 log = logging.getLogger(__name__)
@@ -36,7 +37,8 @@ class Services:
         self.broker = broker or make_broker(self.settings)
         self._analyst = analyst
         self._store = store
-        self._frames: dict[tuple[str, int], pd.DataFrame] = {}
+        self._frames: dict[tuple[str, int, date], pd.DataFrame] = {}
+        self.holdings = HoldingsStore(self.settings.db_path)
 
     # lazy so the MCP server never constructs an API client
     @property
@@ -52,13 +54,16 @@ class Services:
         if self._analyst is None:
             from ai.analyst import Analyst
 
-            self._analyst = Analyst(self.settings.anthropic_api_key, self.settings.anthropic_model)
+            self._analyst = Analyst.from_settings(self.settings)
         return self._analyst
 
     # ------------------------------------------------------------------ data
     def load(self, ticker: str, years: int = 6) -> pd.DataFrame:
-        key = (ticker.upper(), years)
+        """Cached per (ticker, years, calendar day) so a long-running server picks up new closes daily."""
+        key = (ticker.upper(), years, date.today())
         if key not in self._frames:
+            if len(self._frames) > 500:
+                self._frames.clear()
             self._frames[key] = get_history(ticker, years, self.settings.data_source)
         return self._frames[key]
 
@@ -151,6 +156,53 @@ class Services:
             "high_52w": float(df["high"].iloc[-252:].max()),
             "low_52w": float(df["low"].iloc[-252:].min()),
             "latest_ai_note": self.store.latest(ticker),
+        })
+
+    # ------------------------------------------------------------------ my holdings
+    def my_holdings(self) -> list[Holding]:
+        return self.holdings.load()
+
+    def holdings_view(self) -> dict:
+        hs = self.holdings.load()
+        prices = self.last_prices([h.ticker for h in hs])
+        val = valuation(hs, prices)
+        missing = [h.ticker for h in hs if h.ticker not in prices]
+        return {"holdings": hs, "valuation": val, "missing": missing,
+                "total_value": float(val["value"].sum(skipna=True)) if not val.empty else 0.0}
+
+    def holdings_backtest(self, years: int = 5, rebalance: str = "none", holdings: list[Holding] | None = None):
+        hs = holdings if holdings is not None else self.holdings.load()
+        if not hs:
+            raise ValueError("je portfolio is leeg")
+        hist_years = years + 1
+        closes, errors = {}, {}
+        for h in hs:
+            try:
+                closes[h.ticker] = self.load(h.ticker, hist_years)["close"]
+            except Exception as exc:
+                errors[h.ticker] = str(exc)
+        bench = None
+        try:
+            bench = self.load(self.settings.benchmark, hist_years)["close"]
+        except Exception as exc:
+            errors[self.settings.benchmark] = str(exc)
+        prices = {t: float(c.iloc[-1]) for t, c in closes.items()}
+        total_now = float(valuation(hs, prices)["value"].sum(skipna=True)) or None
+        res = run_portfolio_backtest(hs, closes, bench, years=years, rebalance=rebalance,
+                                     cost_pct=self.settings.slippage_pct + self.settings.commission_pct,
+                                     initial_value=total_now)
+        return res, errors
+
+    def holdings_backtest_summary(self, years: int = 5, rebalance: str = "none") -> dict:
+        res, errors = self.holdings_backtest(years, rebalance)
+        return _jsonable({
+            "start": str(res.start.date()), "end": str(res.end.date()), "rebalance": res.rebalance,
+            "benchmark": self.settings.benchmark, "metrics": res.metrics,
+            "benchmark_metrics": res.benchmark_metrics, "weights": res.weights,
+            "per_holding": res.per_holding.to_dict(orient="records"), "dropped": res.dropped,
+            "errors": errors, "data_source": self.settings.data_source,
+            "warning": "Hindsight bias: these holdings were chosen today, so past performance looks better "
+                       "than it would have been in real time.",
         })
 
     # ------------------------------------------------------------------ actions (UI only)

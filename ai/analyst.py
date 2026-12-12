@@ -1,19 +1,27 @@
-"""Qualitative research with Claude. Strictly advisory.
+"""Qualitative research notes. Strictly advisory.
+
+Providers:
+  - "gemini": Google Gemini via REST (free tier key from aistudio.google.com)
+  - "claude": Anthropic Claude via the official SDK (paid API)
+  - "mock":   deterministic rule-based note, no network
 
 The analyst receives numbers computed by ``core/`` and returns a structured
-RiskNote. Its schema has NO quantity, size, price-target or order fields, and any
-extra keys are dropped during validation. Without ANTHROPIC_API_KEY (or on any
-API failure / refusal) it returns a deterministic rule-based note with mode="mock".
+RiskNote. The schema has NO quantity, size, price-target or order fields, and
+any extra keys are dropped during validation. On any failure (no key, HTTP
+error, refusal, invalid JSON) it returns a mock note with ``mock_reason`` set.
 """
 from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import Any, Callable
 
 log = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "claude-opus-5-5"
+DEFAULT_GEMINI_MODEL = "gemini-flash-latest"
+GEMINI_FALLBACK_MODEL = "gemini-2.5-flash"
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
 RISK_NOTE_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -45,7 +53,8 @@ gap risk, crowded trades) based on the headlines provided.
 - "proceed_to_review" means nothing in your review argues against the human reviewing this trade; \
 "caution" means notable risks; "avoid" means a concrete reason the setup is likely invalid \
 (e.g. the pullback is driven by fundamental bad news rather than noise).
-- Keep each list item to one sentence. 2-4 items per list."""
+- Keep each list item to one sentence. 2-4 items per list.
+- Write every text value in Dutch. Keep the enum values exactly as specified (English)."""
 
 _LIST_KEYS = ("bull_case", "bear_case", "key_risks", "event_risk_flags")
 _ENUMS = {k: set(RISK_NOTE_SCHEMA["properties"][k]["enum"]) for k in ("risk_rating", "recommendation", "confidence")}
@@ -53,6 +62,10 @@ _ENUMS = {k: set(RISK_NOTE_SCHEMA["properties"][k]["enum"]) for k in ("risk_rati
 
 class NoteValidationError(ValueError):
     pass
+
+
+class ProviderDeclined(RuntimeError):
+    """The model declined or was blocked by a safety filter."""
 
 
 def validate_note(raw: dict) -> dict:
@@ -74,18 +87,18 @@ def validate_note(raw: dict) -> dict:
     return clean
 
 
-def mock_note(ticker: str, setup: dict, headlines: list[str] | None = None, reason: str = "no API key") -> dict:
-    """Deterministic rule-based note so the app is fully usable offline."""
+def mock_note(ticker: str, setup: dict, headlines: list[str] | None = None, reason: str = "geen AI-key ingesteld") -> dict:
+    """Deterministic rule-based note so the app is fully usable offline and for free."""
     rsi = float(setup.get("rsi", 50))
     stop_pct = float(setup.get("stop_distance_pct", 0.05))
     signal = bool(setup.get("signal"))
     trend_ok = bool(setup.get("trend_ok", True))
 
-    risks = [f"Stop is {stop_pct:.1%} below entry; a gap through it loses more than the planned 1%."]
+    risks = [f"De stop ligt {stop_pct:.1%} onder de koers; een gap erdoorheen kost meer dan de geplande 1%."]
     if stop_pct > 0.08:
-        risks.append("Wide ATR stop implies elevated volatility and a small position size.")
+        risks.append("Brede ATR-stop wijst op hoge volatiliteit en dus een kleine positie.")
     if rsi < 3:
-        risks.append("Extremely oversold readings can reflect news-driven selling, not noise.")
+        risks.append("Extreem oversold kan door nieuws komen in plaats van ruis.")
     rating = "high" if stop_pct > 0.08 or rsi < 3 else "medium" if stop_pct > 0.05 else "low"
     if not signal or not trend_ok:
         rec = "avoid"
@@ -96,22 +109,22 @@ def mock_note(ticker: str, setup: dict, headlines: list[str] | None = None, reas
         "mode": "mock",
         "mock_reason": reason,
         "setup_summary": (
-            f"{ticker.upper()} {'triggers' if signal else 'does not trigger'} the pullback rule: "
-            f"RSI(2)={rsi:.1f}, trend filter {'passed' if trend_ok else 'failed'}, "
-            f"stop {stop_pct:.1%} below the last close."
+            f"{ticker.upper()} {'geeft' if signal else 'geeft geen'} pullback-signaal: "
+            f"RSI(2)={rsi:.1f}, trendfilter {'gehaald' if trend_ok else 'niet gehaald'}, "
+            f"stop {stop_pct:.1%} onder de laatste slotkoers."
         ),
-        "bull_case": ["Short-term oversold within a long-term uptrend historically tends to mean-revert."]
+        "bull_case": ["Kortstondig oversold binnen een lange-termijn uptrend herstelt historisch vaak."]
         if trend_ok else [],
-        "bear_case": ["Rule-based note: no news or fundamentals were reviewed."],
+        "bear_case": ["Regelgebaseerde notitie: nieuws en fundamentals zijn niet bekeken."],
         "key_risks": risks,
-        "event_risk_flags": ["Headlines not analyzed in mock mode."] if headlines else ["No headlines available."],
+        "event_risk_flags": ["Nieuws niet geanalyseerd in mock-modus."] if headlines else ["Geen nieuws beschikbaar."],
         "risk_rating": rating,
         "recommendation": rec,
         "confidence": "low",
     }
 
 
-def _user_prompt(ticker: str, setup: dict, headlines: list[str]) -> str:
+def user_prompt(ticker: str, setup: dict, headlines: list[str]) -> str:
     facts = {k: setup.get(k) for k in ("as_of", "signal", "close", "rsi", "sma_trend", "atr", "trend_ok",
                                        "stop_price", "stop_distance_pct", "data_source")}
     news = "\n".join(f"- {h}" for h in headlines) if headlines else "(no headlines available)"
@@ -121,64 +134,156 @@ def _user_prompt(ticker: str, setup: dict, headlines: list[str]) -> str:
             f"Write the risk note.")
 
 
-class Analyst:
+def gemini_schema(schema: dict) -> dict:
+    """Convert our JSON schema to Gemini's OpenAPI subset (uppercase types, no additionalProperties)."""
+    out: dict[str, Any] = {}
+    for k, v in schema.items():
+        if k == "additionalProperties":
+            continue
+        if k == "type":
+            out[k] = str(v).upper()
+        elif k == "properties":
+            out[k] = {name: gemini_schema(sub) for name, sub in v.items()}
+        elif k == "items":
+            out[k] = gemini_schema(v)
+        else:
+            out[k] = v
+    return out
+
+
+class GeminiProvider:
+    name = "gemini"
+
+    def __init__(self, api_key: str, model: str = DEFAULT_GEMINI_MODEL,
+                 http_post: Callable[..., Any] | None = None, timeout: float = 60.0):
+        self.api_key, self.model, self.timeout = api_key, model, timeout
+        if http_post is None:
+            import requests
+
+            http_post = requests.post
+        self._post = http_post
+
+    def _request(self, model: str, body: dict):
+        return self._post(GEMINI_URL.format(model=model), json=body, timeout=self.timeout,
+                          headers={"x-goog-api-key": self.api_key, "Content-Type": "application/json"})
+
+    def generate(self, ticker: str, setup: dict, headlines: list[str]) -> tuple[dict, str]:
+        body = {
+            "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt(ticker, setup, headlines)}]}],
+            "generationConfig": {"responseMimeType": "application/json",
+                                 "responseSchema": gemini_schema(RISK_NOTE_SCHEMA)},
+        }
+        model = self.model
+        resp = self._request(model, body)
+        if resp.status_code == 404 and model != GEMINI_FALLBACK_MODEL:  # alias retired -> pinned model
+            model = GEMINI_FALLBACK_MODEL
+            resp = self._request(model, body)
+        if resp.status_code == 429:
+            raise RuntimeError("Gemini gratis limiet bereikt, probeer het over een minuut opnieuw")
+        if resp.status_code in (400, 401, 403):
+            raise RuntimeError(f"Gemini weigert de key of het verzoek (HTTP {resp.status_code})")
+        if resp.status_code >= 300:
+            raise RuntimeError(f"Gemini HTTP {resp.status_code}")
+        data = resp.json()
+        if (data.get("promptFeedback") or {}).get("blockReason"):
+            raise ProviderDeclined(f"blocked: {data['promptFeedback']['blockReason']}")
+        cands = data.get("candidates") or []
+        if not cands:
+            raise RuntimeError("Gemini gaf geen antwoord")
+        finish = cands[0].get("finishReason", "STOP")
+        if finish in {"SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"}:
+            raise ProviderDeclined(f"finishReason={finish}")
+        if finish == "MAX_TOKENS":
+            raise RuntimeError("Gemini antwoord afgekapt")
+        text = "".join(p.get("text", "") for p in cands[0].get("content", {}).get("parts", []))
+        return validate_note(json.loads(text)), model
+
+
+class ClaudeProvider:
+    name = "claude"
+
     def __init__(self, api_key: str | None = None, model: str = DEFAULT_MODEL, client: Any | None = None,
-                 use_fallbacks: bool = True):
+                 use_fallbacks: bool | None = None):
         self.model = model
-        self.use_fallbacks = use_fallbacks
-        self.client = client
-        if self.client is None and api_key:
+        # Haiku has no server-side refusal fallback; sending the parameter there would 400.
+        self.use_fallbacks = (not model.startswith("claude-haiku")) if use_fallbacks is None else use_fallbacks
+        if client is None:
             import anthropic
 
-            self.client = anthropic.Anthropic(api_key=api_key)
+            client = anthropic.Anthropic(api_key=api_key)
+        self.client = client
 
-    @property
-    def mode(self) -> str:
-        return "claude" if self.client is not None else "mock"
-
-    def analyze(self, ticker: str, setup: dict, headlines: list[str] | None = None) -> dict:
-        headlines = headlines or []
-        if self.client is None:
-            return mock_note(ticker, setup, headlines)
-        try:
-            return self._call_claude(ticker, setup, headlines)
-        except Exception as exc:  # never let research break the trading workflow
-            log.warning("Claude analysis failed for %s: %s", ticker, exc)
-            return mock_note(ticker, setup, headlines, reason=f"Claude call failed: {type(exc).__name__}: {exc}")
-
-    def _call_claude(self, ticker: str, setup: dict, headlines: list[str]) -> dict:
+    def generate(self, ticker: str, setup: dict, headlines: list[str]) -> tuple[dict, str]:
         import anthropic
 
         kwargs: dict[str, Any] = dict(
             model=self.model,
             max_tokens=16000,
             system=SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": _user_prompt(ticker, setup, headlines)}],
+            messages=[{"role": "user", "content": user_prompt(ticker, setup, headlines)}],
             output_config={"effort": "medium", "format": {"type": "json_schema", "schema": RISK_NOTE_SCHEMA}},
         )
         try:
             if self.use_fallbacks:
-                # server-side refusal fallback: on a policy decline the API reroutes to another model
                 resp = self.client.beta.messages.create(
                     betas=["server-side-fallback-2026-07-01"], fallbacks="default", **kwargs)
             else:
                 resp = self.client.messages.create(**kwargs)
         except anthropic.AuthenticationError as exc:
-            raise RuntimeError("invalid ANTHROPIC_API_KEY") from exc
+            raise RuntimeError("ongeldige ANTHROPIC_API_KEY") from exc
         except anthropic.RateLimitError as exc:
-            raise RuntimeError("rate limited after SDK retries") from exc
+            raise RuntimeError("Claude rate limit bereikt") from exc
         except anthropic.APIStatusError as exc:
-            raise RuntimeError(f"API error {exc.status_code}: {exc.message}") from exc
+            raise RuntimeError(f"Claude API fout {exc.status_code}: {exc.message}") from exc
         except anthropic.APIConnectionError as exc:
-            raise RuntimeError("could not reach the Anthropic API") from exc
+            raise RuntimeError("kan de Anthropic API niet bereiken") from exc
 
         if resp.stop_reason == "refusal":
             cat = getattr(getattr(resp, "stop_details", None), "category", None)
-            return mock_note(ticker, setup, headlines, reason=f"Claude declined (category={cat})")
+            raise ProviderDeclined(f"Claude weigerde (category={cat})")
         if resp.stop_reason == "max_tokens":
-            raise RuntimeError("response truncated at max_tokens")
+            raise RuntimeError("antwoord afgekapt op max_tokens")
         text = next((b.text for b in resp.content if getattr(b, "type", None) == "text"), None)
         if text is None:
-            raise RuntimeError("no text block in response")
-        note = validate_note(json.loads(text))
-        return {"ticker": ticker.upper(), "mode": "claude", "model": getattr(resp, "model", self.model), **note}
+            raise RuntimeError("geen tekst in antwoord")
+        return validate_note(json.loads(text)), getattr(resp, "model", self.model)
+
+
+class Analyst:
+    """Facade used by the app. Pick a provider explicitly, or pass keys and let it resolve."""
+
+    def __init__(self, api_key: str | None = None, model: str = DEFAULT_MODEL, client: Any | None = None,
+                 use_fallbacks: bool | None = None, provider: Any | None = None):
+        if provider is not None:
+            self.provider = provider
+        elif client is not None or api_key:
+            self.provider = ClaudeProvider(api_key, model, client, use_fallbacks)
+        else:
+            self.provider = None
+
+    @classmethod
+    def from_settings(cls, settings) -> "Analyst":
+        kind = settings.resolved_ai_provider
+        if kind == "gemini":
+            return cls(provider=GeminiProvider(settings.gemini_api_key, settings.gemini_model))
+        if kind == "claude":
+            return cls(provider=ClaudeProvider(settings.anthropic_api_key, settings.anthropic_model))
+        return cls()
+
+    @property
+    def mode(self) -> str:
+        return self.provider.name if self.provider is not None else "mock"
+
+    def analyze(self, ticker: str, setup: dict, headlines: list[str] | None = None) -> dict:
+        headlines = headlines or []
+        if self.provider is None:
+            return mock_note(ticker, setup, headlines)
+        try:
+            note, model = self.provider.generate(ticker, setup, headlines)
+        except ProviderDeclined as exc:
+            return mock_note(ticker, setup, headlines, reason=f"{self.mode} weigerde: {exc}")
+        except Exception as exc:  # never let research break the trading workflow
+            log.warning("%s analysis failed for %s: %s", self.mode, ticker, exc)
+            return mock_note(ticker, setup, headlines, reason=f"{self.mode} mislukt: {exc}")
+        return {"ticker": ticker.upper(), "mode": self.mode, "model": model, **note}

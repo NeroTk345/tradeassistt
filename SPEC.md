@@ -20,7 +20,8 @@ Streamlit dashboard with a manual approval queue.
 ```
 tradeassist/
 ├── SPEC.md, README.md, requirements.txt, .env.example
-├── app.py                      # Streamlit dashboard
+├── app.py                      # Streamlit entry: navigation + holdings restore from link
+├── ui/                         # Pages: home, my_portfolio, screener, strategy, paper, research, info
 ├── core/
 │   ├── config.py               # .env loading, Settings (PAPER_TRADING enforced)
 │   ├── data.py                 # OHLCV fetch (yfinance) + disk cache + synthetic fallback
@@ -30,9 +31,10 @@ tradeassist/
 │   ├── risk.py                 # Hard-coded guardrails, position sizing, kill-switch
 │   ├── screener.py             # Runs strategy on a universe, returns setups
 │   ├── broker.py               # BaseBroker, LocalPaperBroker (SQLite), Alpaca/IBKR stubs
+│   ├── portfolio.py            # User holdings: storage, valuation, buy&hold / rebalanced backtest
 │   └── services.py             # Orchestration shared by UI and MCP server
 ├── ai/
-│   ├── analyst.py              # Claude risk-note generator (structured JSON) + mock mode
+│   ├── analyst.py              # Risk notes: Gemini (free) / Claude providers + mock mode
 │   └── store.py                # SQLite persistence of research notes
 ├── mcp_server/
 │   └── server.py               # Read-only MCP tools (stdio)
@@ -123,10 +125,15 @@ CREATE TABLE daily_equity (
   day TEXT PRIMARY KEY,          -- YYYY-MM-DD
   start_equity REAL NOT NULL
 );
+CREATE TABLE holdings (
+  ticker TEXT PRIMARY KEY,
+  shares REAL NOT NULL,
+  cost_basis REAL                -- optional average purchase price
+);
 CREATE TABLE research_notes (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   ticker TEXT NOT NULL,
-  mode TEXT NOT NULL,            -- 'claude' | 'mock'
+  mode TEXT NOT NULL,            -- 'gemini' | 'claude' | 'mock'
   note_json TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
@@ -163,6 +170,7 @@ RiskNote JSON schema (strict, no quantity/size fields):
 | `run_screener` | `tickers?: list[str]` | setups with signal, indicators, stop, preview size |
 | `get_backtest_summary` | `tickers?: list[str]`, `years?: int` | per-ticker + aggregate metrics |
 | `analyze_ticker` | `ticker: str` | technical snapshot + latest stored AI note (no new API call) |
+| `get_my_holdings` | `years?: int`, `rebalance?: none\|monthly` | holdings valuation + backtest vs benchmark |
 
 ## 8. Data sources
 

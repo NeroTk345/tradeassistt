@@ -189,7 +189,7 @@ def test_ai_cannot_inject_size_or_order_fields():
 
 def test_invalid_output_falls_back_to_mock():
     note = Analyst(client=FakeClient(payload=VALID | {"risk_rating": "extreme"})).analyze("AAPL", SETUP)
-    assert note["mode"] == "mock" and "failed" in note["mock_reason"]
+    assert note["mode"] == "mock" and "mislukt" in note["mock_reason"]
 
 
 def test_refusal_and_api_errors_fall_back_to_mock():

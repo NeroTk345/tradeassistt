@@ -18,7 +18,7 @@ if str(ROOT) not in sys.path:
 from mcp.server.mcpserver import MCPServer  # noqa: E402
 from mcp.types import ToolAnnotations  # noqa: E402
 
-from core.services import Services  # noqa: E402
+from core.services import Services, _jsonable  # noqa: E402
 
 logging.basicConfig(stream=sys.stderr, level=logging.WARNING)  # stdout is the MCP channel
 
@@ -76,6 +76,26 @@ def analyze_ticker(ticker: str) -> dict:
     """Technical snapshot for one ticker (signal state, RSI, SMA200, ATR stop, 20-day return,
     52-week range) plus the most recent stored AI risk note, if one was generated in the UI."""
     return services().analyze_ticker(ticker)
+
+
+@mcp.tool(annotations=READ_ONLY)
+def get_my_holdings(years: int = 5, rebalance: str = "none") -> dict:
+    """The user's real holdings (entered in the UI): value per position at last close, weights, P&L vs
+    purchase price, plus a historical backtest of the current mix vs the benchmark (SPY).
+    rebalance: "none" (buy & hold) or "monthly". Note the result is hindsight-biased."""
+    svc = services()
+    view = svc.holdings_view()
+    if not view["holdings"]:
+        return {"holdings": [], "message": "No holdings entered yet (UI page 'Mijn portfolio')."}
+    out = {"total_value": view["total_value"],
+           "positions": view["valuation"].to_dict(orient="records"),
+           "missing_prices": view["missing"]}
+    try:
+        out["backtest"] = svc.holdings_backtest_summary(max(1, min(int(years), 20)),
+                                                        "monthly" if rebalance == "monthly" else "none")
+    except Exception as exc:
+        out["backtest_error"] = str(exc)
+    return _jsonable(out)
 
 
 def main() -> None:

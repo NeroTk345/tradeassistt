@@ -4,11 +4,15 @@ Local stock research and **paper-trading** assistant.
 
 - **Deterministic engine (`core/`)**: data, indicators, a mean-reversion pullback strategy, a
   look-ahead-free backtester, hard-coded risk limits and a SQLite paper broker.
-- **Claude (`ai/`)**: qualitative risk notes only, as strict structured JSON. Claude never sizes
-  positions, never creates or approves orders.
+- **AI (`ai/`)**: qualitative risk notes only, as strict structured JSON, in Dutch. Google Gemini
+  (free tier) or Claude (paid), or rule-based mock notes without a key. The AI never sizes positions,
+  never creates or approves orders.
+- **Mijn portfolio**: enter your real holdings, see value, weights and concentration risk, and backtest
+  the current mix against SPY (buy & hold or monthly rebalancing).
 - **MCP server (`mcp_server/`)**: four read-only tools so you can query the app from Claude Desktop.
-- **Streamlit UI (`app.py`)**: screener, backtest, AI research and a pending-ticket queue with a manual
-  **Approve Paper Trade** button. Nothing fills without that click.
+- **Streamlit UI (`app.py` + `ui/`)**: Dutch multipage app with a homepage, Mijn portfolio, Screener,
+  Strategie-backtest, Paper trading (manual approval queue), AI research and Info. Nothing fills
+  without your click.
 
 See [SPEC.md](SPEC.md) for the architecture, SQLite schema and API contracts.
 
@@ -27,7 +31,10 @@ Edit `.env`:
 
 | Variable | Meaning |
 |---|---|
-| `ANTHROPIC_API_KEY` | Optional. Empty = analyst runs in rule-based **mock** mode. Get a key at console.anthropic.com. |
+| `GEMINI_API_KEY` | Optional, **free**: aistudio.google.com -> Get API key. Free tier prompts may be used by Google to improve its models; rate limits apply. |
+| `ANTHROPIC_API_KEY` | Optional, paid (console.anthropic.com). |
+| `AI_PROVIDER` | `auto` (Gemini if key, else Claude if key, else mock), `gemini`, `claude`, `mock`. |
+| `BENCHMARK` | Benchmark for portfolio backtests, default `SPY`. |
 | `PAPER_TRADING` | Must be `true`. The app refuses to start a broker otherwise. |
 | `ANTHROPIC_MODEL` | Default `claude-opus-5-5`. |
 | `DATA_SOURCE` | `yfinance` (real data, default), `synthetic` (offline, deterministic fake data), `auto` (yfinance, fall back to synthetic). |
@@ -38,7 +45,7 @@ Edit `.env`:
 
 ```bash
 streamlit run app.py          # dashboard on http://localhost:8501
-pytest                        # 51 tests: look-ahead, sizing, kill-switch, broker, AI, smoke
+pytest                        # look-ahead, sizing, kill-switch, broker, AI providers, portfolio, every page
 python -m mcp_server.server   # MCP server on stdio (normally launched by Claude Desktop)
 ```
 
@@ -72,7 +79,8 @@ Restart Claude Desktop. Tools:
 | `get_portfolio` | Cash, equity, positions, pending tickets, daily drawdown, kill-switch |
 | `run_screener(tickers?)` | Setups with signal, RSI, SMA200, ATR stop, preview size |
 | `get_backtest_summary(tickers?, years?)` | Per-ticker and aggregate metrics (cached from the UI when it matches) |
-| `analyze_ticker(ticker)` | Technical snapshot + latest stored AI note. Makes no Claude API call. |
+| `analyze_ticker(ticker)` | Technical snapshot + latest stored AI note. Makes no AI API call. |
+| `get_my_holdings(years?, rebalance?)` | Your holdings, value, P&L and a backtest of the mix vs SPY |
 
 None of the tools can create, approve or cancel trades.
 
@@ -96,7 +104,16 @@ Long only, daily bars: enter at the next open when `close > SMA200` and `RSI(2) 
 (ib_insync, TWS paper port 7497) are stubs with implementation notes; they raise `NotImplementedError`.
 Keep the SQLite ticket queue and risk re-check in front of whichever adapter you finish.
 
+## Streamlit Community Cloud
+
+Deploy from GitHub: main file `app.py`, Python 3.12, secrets as TOML (`PAPER_TRADING = "true"`,
+`DATA_SOURCE = "yfinance"`, optionally `GEMINI_API_KEY`). Every push to `main` redeploys.
+The SQLite database is wiped on restart: holdings are also stored in the page link (`?p=AAPL:10:150,...`),
+so bookmark it, or export CSV.
+
 ## Caveats
+
+- Backtesting the stocks you hold today is hindsight-biased: you picked them knowing how they did.
 
 - yfinance is unofficial and rate-limited. Data is cached per day in `data/cache/`.
 - With `DATA_SOURCE=synthetic` the numbers are fake by design (random walk, no real edge); every
